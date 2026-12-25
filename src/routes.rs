@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
 use serde_json::{json, Value};
 
-use crate::filelist::{FileList, VIDEO_CATEGORIES};
+use crate::filelist::{FileList, Page, VIDEO_CATEGORIES};
 use crate::livesubs::{parse_mkv_header, LiveCues, MkvInfo, MkvTap};
 use crate::media::{preset, Caps, PRESETS};
 use crate::opensubs::OpenSubs;
@@ -326,16 +326,43 @@ async fn movies(State(st): S, Query(q): Q) -> ApiResult<Json<Value>> {
     let page: u32 = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(0);
     let query = q.get("q").map(|s| s.trim().to_string()).unwrap_or_default();
     let cats: Vec<u32> = q.get("cats").map(|c| c.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
-    let key = format!("{page}|{query}|{cats:?}");
-    let mut result = match st.listings.get(&key, Duration::from_secs(15 * 60)) {
-        Some(hit) => hit,
-        None => match filelist.browse(page, &query, &cats).await {
-            Ok(fresh) => {
-                st.listings.put(key, fresh.clone());
-                fresh
-            }
-            Err(err) => st.listings.get(&key, Duration::from_secs(24 * 3600)).ok_or(err)?,
-        },
+    // Browsing (home rows, "All videos"): from the local catalog once it has these categories, so it costs no
+    // FileList page views. Searches, categories the catalog doesn't have yet, and pages past the end of the
+    // catalog (scrolling far back) ask FileList; what they find is added to the catalog.
+    let local = (query.is_empty() && st.catalog.covers(&cats))
+        .then(|| st.catalog.page(page, &cats))
+        .filter(|p| page == 0 || !p.items.is_empty());
+    let mut result = if let Some(mut local) = local {
+        // a full last page: FileList may have older ones
+        local.has_more |= local.items.len() == crate::catalog::PAGE_SIZE;
+        local
+    } else {
+        let key = format!("{page}|{query}|{cats:?}");
+        match st.listings.get(&key, Duration::from_secs(15 * 60)) {
+            Some(hit) => hit,
+            None => match filelist.browse(page, &query, &cats).await {
+                Ok(fresh) => {
+                    st.listings.put(key, fresh.clone());
+                    st.catalog.upsert(&fresh.items);
+                    fresh
+                }
+                Err(err) => match st.listings.get(&key, Duration::from_secs(24 * 3600)) {
+                    Some(stale) => stale,
+                    None => {
+                        // FileList unreachable or blocking the account: what the catalog has, if anything
+                        let local = match (page, query.is_empty()) {
+                            (0, true) => st.catalog.page(0, &cats),
+                            (0, false) => st.catalog.search(&query, &cats),
+                            _ => Page { items: vec![], has_more: false },
+                        };
+                        if local.items.is_empty() {
+                            return Err(err.into());
+                        }
+                        local
+                    }
+                },
+            },
+        }
     };
     for item in &mut result.items {
         item.downloaded = st.lib.has(&item.id);

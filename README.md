@@ -15,6 +15,14 @@ How the exe behaves:
 - **The console window is the app.** Close it to stop. Starting it a second time just opens the browser.
 - **qBittorrent starts automatically** if it's installed but not running. At startup the app turns on qBittorrent's *pre-allocate disk space* option, which keeps big movie files from fragmenting on a hard drive.
 
+## Browsing and FileList's hourly limit
+
+FileList blocks an account for about an hour when it opens too many pages. To stay under that, the home rows and *All videos* come from a local catalog, `data/catalog.json`, instead of live FileList pages:
+- **First run:** the app fetches the newest 200 titles of each video category (4 pages each) in the background, at most one page a minute. Rows that aren't in the catalog yet still load live from FileList.
+- **After that:** every 15 minutes it checks FileList's newest uploads (usually a single page) and adds new titles. The catalog keeps the newest 1,000 titles per category.
+- **Searches** still ask FileList, and what they find is added to the catalog. When FileList is blocking the account, searches and rows fall back to what the catalog has.
+- **While a video plays,** the catalog sync waits.
+
 ## Watching
 
 - **Auto quality** (the default) checks what the device can decode and how fast the connection is (measured once every 15 minutes):
@@ -64,6 +72,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1   # → FileListCinema.exe wi
 | `src/main.rs` | Startup, shared state, single instance, browser launch |
 | `src/routes.rs` | HTTP API, media endpoints, viewer tracking (downloads stop during playback, media log) |
 | `src/filelist.rs` | FileList website login + scraping, or the passkey API; movie-only filter |
+| `src/catalog.rs` | Local catalog of FileList titles (`data/catalog.json`) and its background sync |
 | `src/qbit.rs` | qBittorrent Web API client, throttling, settings |
 | `src/library.rs`, `src/torrent.rs` | Downloads, progress from verified pieces, piece-aware streaming |
 | `src/media.rs` | ffprobe (cached), Quick Sync/libx264, converted streams, HLS sessions |

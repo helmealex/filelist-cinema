@@ -1,0 +1,13 @@
+{
+  "id": "com.filelistcinema.tv",
+  "version": "1.0.0",
+  "vendor": "FileList Cinema",
+  "type": "web",
+  "main": "index.html",
+  "title": "FileList Cinema",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "bgColor": "#141414",
+  "resolution": "1920x1080",
+  "disableBackHistoryAPI": true
+}

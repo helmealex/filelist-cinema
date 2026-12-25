@@ -8,7 +8,7 @@ use regex::Regex;
 use reqwest::header::{CONTENT_TYPE, ORIGIN, REFERER};
 use reqwest::Url;
 use scraper::{ElementRef, Html, Node, Selector};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
@@ -40,7 +40,7 @@ pub const VIDEO_CATEGORIES: &[(u32, &str)] = &[
     (12, "Videoclips"),
 ];
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Movie {
     pub id: String,
@@ -54,7 +54,9 @@ pub struct Movie {
     pub leechers: Option<u64>,
     pub added: String,
     pub freeleech: bool,
+    #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub downloaded: bool,
 }
 
@@ -65,7 +67,7 @@ pub struct Page {
     pub has_more: bool,
 }
 
-fn normalize_cats(cats: &[u32]) -> Vec<u32> {
+pub fn normalize_cats(cats: &[u32]) -> Vec<u32> {
     let valid: Vec<u32> = cats.iter().copied().filter(|c| VIDEO_CATEGORIES.iter().any(|(id, _)| id == c)).collect();
     if valid.is_empty() { VIDEO_CATEGORIES.iter().map(|(id, _)| *id).collect() } else { valid }
 }
@@ -73,7 +75,7 @@ fn normalize_cats(cats: &[u32]) -> Vec<u32> {
 // FileList ignores the category filter when searching (games, apps, music… come back too), so filter ourselves.
 static MOVIE_CATEGORY_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(filme|movies)\b").unwrap());
 
-fn is_wanted(m: &Movie, cats: &[u32]) -> bool {
+pub fn is_wanted(m: &Movie, cats: &[u32]) -> bool {
     match m.category_id {
         Some(id) => cats.contains(&id),
         None => {

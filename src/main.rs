@@ -1,6 +1,7 @@
 //! FileList Cinema: browse FileList movies, download them with qBittorrent and stream them to any browser
 //! (PC, phone, TV). A single native executable with the web UI built in.
 
+mod catalog;
 mod config;
 mod filelist;
 mod library;
@@ -23,6 +24,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 
+use crate::catalog::Catalog;
 use crate::config::Settings;
 use crate::filelist::{FileList, Page};
 use crate::library::Library;
@@ -37,6 +39,8 @@ pub struct AppState {
     pub settings: RwLock<Settings>,
     pub filelist: RwLock<Option<Arc<FileList>>>,
     pub listings: TtlCache<Page>,
+    /// Local copy of the newest FileList titles: the home rows are served from it (see catalog.rs)
+    pub catalog: Catalog,
     pub posters: Arc<Posters>,
     pub qbit: Arc<Qbit>,
     pub lib: Arc<Library>,
@@ -207,6 +211,7 @@ async fn main() {
     let state = Arc::new(AppState {
         filelist: RwLock::new(filelist),
         listings: TtlCache::default(),
+        catalog: Catalog::load(settings.data_dir.join("catalog.json")),
         posters,
         qbit: qbit.clone(),
         lib: lib.clone(),
@@ -244,6 +249,8 @@ async fn main() {
         tokio::spawn(async move { routes::refresh_downloads_forever(st).await });
         let st = state.clone();
         tokio::spawn(async move { routes::watch_playback_forever(st).await });
+        let st = state.clone();
+        tokio::spawn(async move { catalog::sync_forever(st).await });
     }
 
     let addr: SocketAddr = format!("{}:{}", settings.host, settings.port)

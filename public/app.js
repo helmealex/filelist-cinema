@@ -1512,6 +1512,40 @@ $('#detailsDialog').addEventListener('close', () => (state.detailsId = null));
 const FOCUSABLE =
   'button:not([disabled]):not([tabindex="-1"]), a[href]:not(.hidden), input:not([type="hidden"]):not([hidden]), select, video[tabindex="0"]';
 const BACK_KEYS = new Set(['Escape', 'GoBack', 'BrowserBack', 'Backspace']);
+// Opened by the LG webOS app (tv-app/), which adds ?app=webos
+const IN_TV_APP = new URLSearchParams(location.search).get('app') === 'webos';
+
+// Magic Remote wheel: in an LG app, webOS hands the page wheel events but doesn't scroll anything for them (its
+// browser does). So scroll here: the nearest scrollable box under the pointer (a dialog, the downloads list) or the
+// page, unless a dialog covers it. Each notch adds to one smooth scroll, so a fast spin isn't lost to the next
+// notch restarting the animation.
+if (IN_TV_APP) {
+  const WHEEL_STEP = 160; // px per notch
+  const wheelTargets = new WeakMap(); // scroller → { top, at }
+  const canScrollY = (el) => {
+    const oy = getComputedStyle(el).overflowY;
+    return (oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 1;
+  };
+  window.addEventListener(
+    'wheel',
+    (e) => {
+      if (e.defaultPrevented || !e.deltaY) return;
+      let el = e.target instanceof Element ? e.target : null;
+      while (el && el !== document.body && el !== document.documentElement && !canScrollY(el)) el = el.parentElement;
+      const scroller = el && el !== document.body && el !== document.documentElement ? el : document.scrollingElement;
+      if (scroller === document.scrollingElement && document.querySelector('dialog[open]')) return; // not the page behind a dialog
+      const max = scroller.scrollHeight - scroller.clientHeight;
+      const now = performance.now();
+      const prev = wheelTargets.get(scroller);
+      const from = prev && now - prev.at < 500 ? prev.top : scroller.scrollTop;
+      const top = Math.max(0, Math.min(max, from + Math.sign(e.deltaY) * WHEEL_STEP));
+      wheelTargets.set(scroller, { top, at: now });
+      scroller.scrollTo({ top, behavior: 'smooth' });
+      e.preventDefault();
+    },
+    { passive: false },
+  );
+}
 
 function navScope() {
   const dialogs = [...document.querySelectorAll('dialog[open]')];
@@ -1639,6 +1673,7 @@ document.addEventListener('keydown', (e) => {
     }
     if (e.key === 'Escape' && document.querySelector('dialog[open]')) return; // the dialog closes itself
     if (goBack()) e.preventDefault();
+    else if (IN_TV_APP) window.close(); // nothing left to close: leave the LG app (tv-app/)
     return;
   }
 

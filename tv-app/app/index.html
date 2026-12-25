@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FileList Cinema</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #141414; color: #e5e5e5; font: 28px/1.4 system-ui, sans-serif; }
+  main { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 28px; text-align: center; }
+  img { width: 130px; height: 130px; }
+  h1 { margin: 0; font-size: 56px; color: #fff; }
+  #status { min-height: 1.4em; color: #b3b3b3; }
+  form { display: flex; flex-direction: column; align-items: center; gap: 20px; }
+  form[hidden] { display: none; }
+  label { color: #b3b3b3; }
+  input, button { font: inherit; padding: 14px 24px; border-radius: 8px; border: 3px solid #555; background: #222; color: #fff; }
+  input { width: 560px; text-align: center; }
+  button { min-width: 260px; cursor: pointer; }
+  input:focus, button:focus { outline: none; border-color: #e50914; background: #333; }
+  .row { display: flex; gap: 20px; }
+  .hint { font-size: 22px; color: #808080; }
+</style>
+</head>
+<body>
+<main>
+  <img src="largeIcon.png" alt="">
+  <h1>FileList Cinema</h1>
+  <div id="status">Starting…</div>
+  <form id="form" hidden>
+    <label for="server">Server address (the PC running FileListCinema.exe)</label>
+    <input id="server" type="text" inputmode="url" placeholder="192.168.1.147:3000" autocomplete="off" spellcheck="false">
+    <div class="row">
+      <button type="submit" id="connect">Connect</button>
+      <button type="button" id="scan">Search the network</button>
+    </div>
+  </form>
+  <div class="hint" id="hint">Press OK to change the server</div>
+</main>
+<script src="launcher.js"></script>
+</body>
+</html>
