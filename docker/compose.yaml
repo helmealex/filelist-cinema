@@ -1,0 +1,39 @@
+# PUID, PGID, MOVIES_DIR and TZ come from the .env file that install.sh writes here.
+name: filelist-cinema
+services:
+  cinema:
+    build: .
+    image: filelist-cinema:local
+    container_name: filelist-cinema
+    init: true
+    user: "${PUID}:${PGID}"
+    environment:
+      TZ: ${TZ}
+    ports:
+      # Reachable on the network, because the LG TV app connects to port 3000 directly
+      - "3000:3000"
+    volumes:
+      - ./config:/config
+      - ${MOVIES_DIR}:/downloads
+    depends_on:
+      - qbittorrent
+    restart: unless-stopped
+
+  qbittorrent:
+    # Stay on 5.1.x: newer versions renamed the login cookie, and the app can't sign in to them
+    image: linuxserver/qbittorrent:5.1.4
+    container_name: cinema-qbittorrent
+    environment:
+      PUID: ${PUID}
+      PGID: ${PGID}
+      TZ: ${TZ}
+      WEBUI_PORT: "8081"
+      TORRENTING_PORT: "6881"
+    ports:
+      - "127.0.0.1:8081:8081" # Web UI: only on the laptop itself
+      - "6881:6881"
+      - "6881:6881/udp"
+    volumes:
+      - ./qbittorrent:/config
+      - ${MOVIES_DIR}:/downloads
+    restart: unless-stopped

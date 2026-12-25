@@ -5,7 +5,7 @@
 
 const KEY = 'flc.server';
 const PORT = 3000;
-const DEFAULT_SERVER = '192.168.1.147:3000'; // the PC's address when the app was made; found again by the search if it changes
+const DEFAULT_SERVER = '192.168.3.58:3000'; // the laptop server's address; found again by the search if it changes
 const FALLBACK_SUBNETS = ['192.168.1', '192.168.0', '192.168.3', '10.0.0'];
 
 const $ = (s) => document.querySelector(s);

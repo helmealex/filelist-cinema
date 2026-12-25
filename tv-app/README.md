@@ -2,7 +2,7 @@
 
 An app for the TV's home screen. It finds FileList Cinema on the home network and opens it full-screen, with the same remote controls as in the TV browser.
 
-- **Finding the server:** on start it tries the last server it used, then `192.168.1.147:3000`, then searches the local network (`192.168.x.x` / `10.0.0.x`, port 3000). The server must listen on the network: `HOST=0.0.0.0` in `.env`.
+- **Finding the server:** on start it tries the last server it used, then `192.168.3.58:3000`, then searches the local network (`192.168.x.x` / `10.0.0.x`, port 3000). The server must listen on the network: `HOST=0.0.0.0` in `.env`.
 - **Choosing a server:** press OK while it says "Connecting…" to type an address or search again.
 - **Back** on the FileList Cinema home screen (nothing open) exits the app.
 

@@ -268,7 +268,7 @@ async fn setup(State(st): S, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
     client.verify().await.map_err(|e| ApiError::bad_request(format!("{e:#}")).with(json!({ "field": "filelist" })))?;
     let previous = st.qbit.credentials();
     st.qbit.set_credentials(qbit.clone());
-    if let Err(err) = st.qbit.json("app/version", &[]).await {
+    if let Err(err) = st.qbit.check().await {
         st.qbit.set_credentials(previous);
         return Err(ApiError::bad_request(format!("{err:#}")).with(json!({ "field": "qbit" })));
     }

@@ -112,6 +112,11 @@ impl Qbit {
         Ok(self.request(endpoint, query, Body::None).await?.json().await?)
     }
 
+    /// Check that qBittorrent answers and accepts the login. The version is plain text ("v5.1.4"), not JSON.
+    pub async fn check(&self) -> Result<()> {
+        self.request("app/version", &[], Body::None).await.map(|_| ())
+    }
+
     pub async fn post(&self, endpoint: &str, fields: &[(&str, &str)]) -> Result<()> {
         let form = fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         self.request(endpoint, &[], Body::Form(form)).await.map(|_| ())
@@ -272,5 +277,20 @@ impl Qbit {
             }
             Err(err) => eprintln!("[qbit] could not remove the old streaming speed limits: {err:#}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn check_accepts_the_plain_text_version() {
+        let app = axum::Router::new().route("/api/v2/app/version", axum::routing::get(|| async { "v5.1.4" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let qbit = Qbit::new(Credentials { url, username: "admin".into(), password: "x".into() }, None);
+        qbit.check().await.unwrap();
     }
 }
