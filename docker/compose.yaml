@@ -1,5 +1,9 @@
 # PUID, PGID, MOVIES_DIR and TZ come from the .env file that install.sh writes here.
+# install.sh also writes compose.override.yaml, which gives the app the graphics chip if there is one.
 name: filelist-cinema
+x-logging: &logging
+  driver: json-file
+  options: { max-size: 5m, max-file: "2" }
 services:
   cinema:
     build: .
@@ -18,6 +22,7 @@ services:
     depends_on:
       - qbittorrent
     restart: unless-stopped
+    logging: *logging
 
   qbittorrent:
     # Stay on 5.1.x: newer versions renamed the login cookie, and the app can't sign in to them
@@ -37,3 +42,5 @@ services:
       - ./qbittorrent:/config
       - ${MOVIES_DIR}:/downloads
     restart: unless-stopped
+    logging: *logging
+    cpu_shares: 256 # when the processor is full, playing and converting go first (default: 1024)

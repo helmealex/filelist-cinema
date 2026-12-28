@@ -21,6 +21,19 @@ install -d -o "$uid" -g "$gid" config config/data qbittorrent qbittorrent/qBitto
 printf 'PUID=%s\nPGID=%s\nMOVIES_DIR=%s\nTZ=%s\n' "$uid" "$gid" "$movies" \
   "$(cat /etc/timezone 2>/dev/null || echo Etc/UTC)" > .env
 
+# Give the app the graphics chip, for faster video conversion
+rm -f compose.override.yaml
+render=$(ls /dev/dri/renderD* 2>/dev/null | head -n 1 || true)
+if [ -n "$render" ]; then
+  cat > compose.override.yaml <<YAML
+# Written by install.sh
+services:
+  cinema:
+    devices: ["$render:$render"]
+    group_add: ["$(stat -c %g "$render")"]
+YAML
+fi
+
 echo "> Building the app image (downloads ffmpeg, can take several minutes)"
 docker compose build
 
@@ -59,6 +72,14 @@ for _ in $(seq 60); do
   sleep 2
 done
 [ "${ok:-}" = 1 ] || { docker logs --tail 30 filelist-cinema; fail "the app did not start; its log is above"; }
+
+# The app tests the graphics chip when it starts
+for _ in $(seq 60); do
+  encoder=$(docker logs "$(docker compose ps -q cinema)" 2>&1 | grep -E '^(Video encoder|GPU encoding)' || true)
+  case $encoder in *"Video encoder"*) break ;; esac
+  sleep 1
+done
+echo "> ${encoder:-Video encoder: not known yet}"
 
 if app-name list | grep -qw cinema; then
   echo "> cinema is already registered in app-name; leaving it as it is"

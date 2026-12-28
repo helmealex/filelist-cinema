@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -33,16 +33,74 @@ const INDEX_HTML: &str = include_str!("../public/index.html");
 const APP_JS: &str = include_str!("../public/app.js");
 const STYLE_CSS: &str = include_str!("../public/style.css");
 const HLS_JS: &str = include_str!("../public/vendor/hls.min.js");
+
+/// A UI file and its gzip version (compressed once, on first use).
+struct Asset {
+    content_type: &'static str,
+    body: Bytes,
+    gzip: Bytes,
+}
+
+impl Asset {
+    fn new(content_type: &'static str, body: impl Into<Bytes>) -> Asset {
+        use std::io::Write;
+        let body = body.into();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let gzip = gz.write_all(&body).and_then(|()| gz.finish()).unwrap_or_default();
+        Asset { content_type, body, gzip: gzip.into() }
+    }
+
+    fn respond(&self, headers: &HeaderMap, versioned: bool) -> Response {
+        let has = |name, wanted: &str| headers.get(name).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains(wanted));
+        let etag = format!("\"{}\"", *BUILD);
+        let common = [
+            (header::ETAG, etag.clone()),
+            (header::VARY, "Accept-Encoding".into()),
+            // the page asks for ?v=<build>, so a new version is a new URL
+            (header::CACHE_CONTROL, if versioned { "public, max-age=31536000, immutable" } else { "no-cache" }.into()),
+        ];
+        if has(header::IF_NONE_MATCH, &etag) {
+            return (StatusCode::NOT_MODIFIED, common).into_response();
+        }
+        let content_type = [(header::CONTENT_TYPE, self.content_type)];
+        if has(header::ACCEPT_ENCODING, "gzip") && !self.gzip.is_empty() {
+            return (common, content_type, [(header::CONTENT_ENCODING, "gzip")], self.gzip.clone()).into_response();
+        }
+        (common, content_type, self.body.clone()).into_response()
+    }
+}
+
+/// Identifies this version of the UI: it changes when the app is updated, not on every start, so browsers keep
+/// their cached copies.
+pub static BUILD: LazyLock<String> = LazyLock::new(|| {
+    use sha1::{Digest, Sha1};
+    let mut hash = Sha1::new();
+    for part in [env!("CARGO_PKG_VERSION"), INDEX_HTML, APP_JS, STYLE_CSS, HLS_JS] {
+        hash.update(part.as_bytes());
+    }
+    hash.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect()
+});
+
+static INDEX: LazyLock<Asset> = LazyLock::new(|| {
+    let mut html = INDEX_HTML.to_string();
+    for file in ["app.js", "style.css", "hls.min.js"] {
+        html = html.replace(&format!("{file}\""), &format!("{file}?v={}\"", *BUILD));
+    }
+    Asset::new("text/html; charset=utf-8", html)
+});
+static APP: LazyLock<Asset> = LazyLock::new(|| Asset::new("text/javascript", APP_JS));
+static STYLE: LazyLock<Asset> = LazyLock::new(|| Asset::new("text/css", STYLE_CSS));
+static HLS: LazyLock<Asset> = LazyLock::new(|| Asset::new("text/javascript", HLS_JS));
 const ICON_PNG: &[u8] = include_bytes!("../public/icon.png");
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        // UI (TV browsers cache aggressively: always revalidate, version the script URLs per start)
+        // UI (TV browsers cache aggressively: always revalidate the page, version the script URLs)
         .route("/", get(index))
         .route("/index.html", get(index))
-        .route("/app.js", get(|| async { asset("text/javascript", APP_JS) }))
-        .route("/style.css", get(|| async { asset("text/css", STYLE_CSS) }))
-        .route("/vendor/hls.min.js", get(|| async { asset("text/javascript", HLS_JS) }))
+        .route("/app.js", get(|h: HeaderMap, q: Q| asset(&APP, h, q)))
+        .route("/style.css", get(|h: HeaderMap, q: Q| asset(&STYLE, h, q)))
+        .route("/vendor/hls.min.js", get(|h: HeaderMap, q: Q| asset(&HLS, h, q)))
         .route("/icon.png", get(|| async { ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=86400")], ICON_PNG) }))
         // API
         .route("/api/config", get(config))
@@ -71,16 +129,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-fn asset(content_type: &'static str, body: &'static str) -> Response {
-    ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+async fn asset(asset: &'static LazyLock<Asset>, headers: HeaderMap, Query(q): Q) -> Response {
+    asset.respond(&headers, q.get("v") == Some(&*BUILD))
 }
 
-async fn index(State(st): S) -> Response {
-    let html = INDEX_HTML
-        .replace("app.js\"", &format!("app.js?v={}\"", st.build))
-        .replace("style.css\"", &format!("style.css?v={}\"", st.build))
-        .replace("hls.min.js\"", &format!("hls.min.js?v={}\"", st.build));
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], html).into_response()
+async fn index(headers: HeaderMap) -> Response {
+    INDEX.respond(&headers, false)
 }
 
 fn remote_ip(req: &Request) -> String {
@@ -97,7 +151,7 @@ async fn common(State(st): S, req: Request, next: Next) -> Response {
     let line = format!("{} {}", req.method(), req.uri());
     let mut res = next.run(req).await;
     if path.starts_with("/api/") {
-        if let Ok(v) = HeaderValue::from_str(&st.build) {
+        if let Ok(v) = HeaderValue::from_str(&BUILD) {
             res.headers_mut().insert("X-Build", v);
         }
     }
@@ -227,6 +281,7 @@ async fn config(State(st): S) -> Json<Value> {
         "categories": VIDEO_CATEGORIES.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
         "ffmpeg": st.media.ffmpeg.is_some(),
         "encoder": st.media.encoder_name(),
+        "autoMaxHeight": st.media.auto_max_height(),
         "quality": PRESETS.iter().map(|(k, p)| (k.to_string(), json!(p))).collect::<serde_json::Map<_, _>>(),
         "opensubtitles": st.subs.opensubs.lock().unwrap().is_some(),
         "defaults": {
@@ -264,7 +319,7 @@ async fn setup(State(st): S, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
     let os_user = field("opensubtitlesUsername");
     let os_pass = keep(b["opensubtitlesPassword"].as_str().unwrap_or("").to_string(), &current.opensubtitles_password);
 
-    let client = FileList::create(&username, &password, &passkey).map_err(|e| ApiError::bad_request(e.to_string()).with(json!({ "field": "filelist" })))?;
+    let client = FileList::create(&username, &password, &passkey, &st.usage).map_err(|e| ApiError::bad_request(e.to_string()).with(json!({ "field": "filelist" })))?;
     client.verify().await.map_err(|e| ApiError::bad_request(format!("{e:#}")).with(json!({ "field": "filelist" })))?;
     let previous = st.qbit.credentials();
     st.qbit.set_credentials(qbit.clone());
@@ -319,6 +374,51 @@ fn require_filelist(st: &AppState) -> ApiResult<Arc<FileList>> {
 
 // ---------- browsing ----------
 
+/// The outcome of a FileList page fetch, once there is one.
+pub type Fetch = tokio::sync::watch::Receiver<Option<Result<Page, String>>>;
+
+/// A listing from FileList, cached for 15 minutes. The fetch runs on its own: when the browser goes away (a page
+/// refresh), it still finishes and is kept, and the refreshed page waits for it instead of asking FileList again.
+async fn live_page(st: &Arc<AppState>, filelist: Arc<FileList>, key: &str, page: u32, query: &str, cats: &[u32]) -> anyhow::Result<Page> {
+    let mut fetch = {
+        let mut fetching = st.fetching.lock().unwrap();
+        // checked under the lock: a fetch stores its result before it leaves the map
+        if let Some(hit) = st.listings.get(key, Duration::from_secs(15 * 60)) {
+            return Ok(hit);
+        }
+        match fetching.get(key) {
+            Some(running) => running.clone(),
+            None => {
+                st.usage.check_budget()?;
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                fetching.insert(key.to_string(), rx.clone());
+                let (st, key, query, cats) = (st.clone(), key.to_string(), query.to_string(), cats.to_vec());
+                tokio::spawn(async move {
+                    let result = filelist.browse(page, &query, &cats).await;
+                    if let Ok(fresh) = &result {
+                        st.listings.put(key.clone(), fresh.clone());
+                        st.catalog.upsert(&fresh.items);
+                        if page == 0 && query.is_empty() {
+                            st.catalog.mark_row(&cats);
+                        }
+                    }
+                    st.fetching.lock().unwrap().remove(&key);
+                    let _ = tx.send(Some(result.map_err(|e| format!("{e:#}"))));
+                });
+                rx
+            }
+        }
+    };
+    let result = fetch.wait_for(Option::is_some).await.map(|r| r.clone());
+    match result {
+        Ok(Some(result)) => result.map_err(anyhow::Error::msg),
+        _ => {
+            st.fetching.lock().unwrap().remove(key);
+            anyhow::bail!("Could not read the FileList page")
+        }
+    }
+}
+
 /// Listings are cached for 15 minutes: FileList allows an account only so many pages per hour. When the site
 /// refuses, an older copy is better than an error.
 async fn movies(State(st): S, Query(q): Q) -> ApiResult<Json<Value>> {
@@ -338,29 +438,22 @@ async fn movies(State(st): S, Query(q): Q) -> ApiResult<Json<Value>> {
         local
     } else {
         let key = format!("{page}|{query}|{cats:?}");
-        match st.listings.get(&key, Duration::from_secs(15 * 60)) {
-            Some(hit) => hit,
-            None => match filelist.browse(page, &query, &cats).await {
-                Ok(fresh) => {
-                    st.listings.put(key, fresh.clone());
-                    st.catalog.upsert(&fresh.items);
-                    fresh
-                }
-                Err(err) => match st.listings.get(&key, Duration::from_secs(24 * 3600)) {
-                    Some(stale) => stale,
-                    None => {
-                        // FileList unreachable or blocking the account: what the catalog has, if anything
-                        let local = match (page, query.is_empty()) {
-                            (0, true) => st.catalog.page(0, &cats),
-                            (0, false) => st.catalog.search(&query, &cats),
-                            _ => Page { items: vec![], has_more: false },
-                        };
-                        if local.items.is_empty() {
-                            return Err(err.into());
-                        }
-                        local
+        match live_page(&st, filelist, &key, page, &query, &cats).await {
+            Ok(fresh) => fresh,
+            Err(err) => match st.listings.get(&key, Duration::from_secs(24 * 3600)) {
+                Some(stale) => stale,
+                None => {
+                    // FileList unreachable or blocking the account: what the catalog has, if anything
+                    let local = match (page, query.is_empty()) {
+                        (0, true) => st.catalog.page(0, &cats),
+                        (0, false) => st.catalog.search(&query, &cats),
+                        _ => Page { items: vec![], has_more: false },
+                    };
+                    if local.items.is_empty() {
+                        return Err(err.into());
                     }
-                },
+                    local
+                }
             },
         }
     };
@@ -398,12 +491,22 @@ async fn meta(State(st): S, Query(q): Q) -> Response {
 
 /// Instant: the latest snapshot from the background refresher (or the library as known from disk, right after
 /// startup), never waiting for qBittorrent.
-async fn downloads(State(st): S) -> Json<Value> {
-    let snapshot = st.downloads.read().unwrap().clone();
-    Json(Value::Array(snapshot.unwrap_or_else(|| st.lib.placeholders())))
+async fn downloads(State(st): S) -> Response {
+    let last = st.downloads_polled.swap(crate::util::now_ms(), Ordering::Relaxed);
+    if crate::util::now_ms().saturating_sub(last) > WATCHED_FOR_MS {
+        st.refresh_downloads.notify_one(); // nobody was looking until now: the snapshot may be old
+    }
+    let json = match st.downloads.read().unwrap().as_ref() {
+        Some(list) => serde_json::to_vec(list),
+        None => serde_json::to_vec(&st.lib.placeholders()),
+    };
+    ([(header::CONTENT_TYPE, "application/json")], json.unwrap_or_default()).into_response()
 }
 
-/// Keeps the downloads snapshot fresh (every 2 s, or right away after a change) and runs the background work
+/// An open page asks for the downloads every 2 s; after this long without a request, no page is open.
+const WATCHED_FOR_MS: u64 = 10_000;
+
+/// Keeps the downloads snapshot fresh (every 2 s while a page is open, else every 30 s; right away after a change) and runs the background work
 /// that depends on it.
 pub async fn refresh_downloads_forever(st: Arc<AppState>) {
     loop {
@@ -422,9 +525,10 @@ pub async fn refresh_downloads_forever(st: Arc<AppState>) {
             }
         }
         *st.downloads.write().unwrap() = Some(list);
+        let watched = crate::util::now_ms().saturating_sub(st.downloads_polled.load(Ordering::Relaxed)) <= WATCHED_FOR_MS;
         tokio::select! {
             _ = st.refresh_downloads.notified() => {}
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(if watched { 2 } else { 30 })) => {}
         }
     }
 }
@@ -435,7 +539,9 @@ async fn add_download(State(st): S, Path(id): Path<String>, body: Option<Json<Va
     }
     let filelist = require_filelist(&st)?;
     if !st.lib.has(&id) {
-        let bytes = filelist.download(&id).await?;
+        // on its own, so a page refresh can't cancel a login halfway and cause another one
+        let torrent = id.clone();
+        let bytes = tokio::spawn(async move { filelist.download(&torrent).await }).await.map_err(anyhow::Error::from)??;
         let b = body.map(|Json(b)| b).unwrap_or(Value::Null);
         let name = b["name"].as_str().map(str::to_string).unwrap_or_else(|| format!("Torrent {id}"));
         let text = |k: &str| b[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);

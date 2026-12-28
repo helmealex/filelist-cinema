@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 
 use crate::catalog::Catalog;
 use crate::config::Settings;
-use crate::filelist::{FileList, Page};
+use crate::filelist::{FileList, Page, Usage};
 use crate::library::Library;
 use crate::media::Media;
 use crate::opensubs::OpenSubs;
@@ -39,6 +39,9 @@ pub struct AppState {
     pub settings: RwLock<Settings>,
     pub filelist: RwLock<Option<Arc<FileList>>>,
     pub listings: TtlCache<Page>,
+    /// FileList pages being fetched right now, by listing key: everyone who wants one waits for the same request
+    pub fetching: StdMutex<std::collections::HashMap<String, routes::Fetch>>,
+    pub usage: Arc<Usage>,
     /// Local copy of the newest FileList titles: the home rows are served from it (see catalog.rs)
     pub catalog: Catalog,
     pub posters: Arc<Posters>,
@@ -52,8 +55,9 @@ pub struct AppState {
     /// When a device last showed it was playing a video (ms since the epoch; 0 = never)
     pub last_playback: AtomicU64,
     pub playback_changed: tokio::sync::Notify,
-    pub build: String,
-    pub media_log: PathBuf,
+    /// When a page last asked for the downloads (ms since the epoch)
+    pub downloads_polled: AtomicU64,
+    pub media_log: StdMutex<Option<std::fs::File>>,
     pub seen_agents: StdMutex<HashSet<String>>,
     pub noise: bytes::Bytes,
     pub live: Arc<livesubs::LiveCues>,
@@ -94,10 +98,18 @@ impl AppState {
         let entry = format!("{} {line}", timestamp());
         println!("{entry}");
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.media_log) {
+        if let Some(f) = self.media_log.lock().unwrap().as_mut() {
             let _ = writeln!(f, "{entry}");
         }
     }
+}
+
+/// Open the media log for appending; a log over 5 MB is set aside first (one older log is kept).
+fn open_media_log(path: &std::path::Path) -> Option<std::fs::File> {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 5_000_000) {
+        let _ = std::fs::rename(path, path.with_extension("old.log"));
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
 }
 
 fn timestamp() -> String {
@@ -161,7 +173,8 @@ async fn main() {
     let ffmpeg = config::find_tool("ffmpeg", settings.ffmpeg_path.as_deref());
     let ffprobe = config::find_tool("ffprobe", settings.ffprobe_path.as_deref());
 
-    let filelist = match FileList::create(&settings.filelist_username, &settings.filelist_password, &settings.filelist_passkey) {
+    let usage = Usage::load(settings.data_dir.join("filelist-usage.json"));
+    let filelist = match FileList::create(&settings.filelist_username, &settings.filelist_password, &settings.filelist_passkey, &usage) {
         Ok(f) => Some(Arc::new(f)),
         Err(err) => {
             println!("Setup needed: {err}");
@@ -211,7 +224,9 @@ async fn main() {
     let state = Arc::new(AppState {
         filelist: RwLock::new(filelist),
         listings: TtlCache::default(),
-        catalog: Catalog::load(settings.data_dir.join("catalog.json")),
+        fetching: Default::default(),
+        usage,
+        catalog: Catalog::load(&settings.data_dir),
         posters,
         qbit: qbit.clone(),
         lib: lib.clone(),
@@ -222,8 +237,8 @@ async fn main() {
         active_streams,
         last_playback: AtomicU64::new(0),
         playback_changed: tokio::sync::Notify::new(),
-        build: util::base36_now(),
-        media_log: settings.data_dir.join("media.log"),
+        downloads_polled: AtomicU64::new(0),
+        media_log: StdMutex::new(open_media_log(&settings.data_dir.join("media.log"))),
         seen_agents: StdMutex::new(HashSet::new()),
         noise: noise(1 << 20),
         live,
@@ -257,8 +272,10 @@ async fn main() {
         .parse()
         .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], settings.port)));
     let local_url = format!("http://localhost:{}", settings.port);
+    use axum::serve::ListenerExt;
     let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
+        // send small answers right away
+        Ok(l) => l.tap_io(|io| { let _ = io.set_nodelay(true); }),
         Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
             // started twice (e.g. double-clicked again): just show the running app
             println!("FileList Cinema is already running on port {}. Opening it in the browser…", settings.port);

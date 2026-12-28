@@ -281,7 +281,7 @@ pub fn parse_mkv_header(buf: &[u8]) -> Option<MkvInfo> {
     found_tracks.then_some(info)
 }
 
-fn for_each_child(mut data: &[u8], mut f: impl FnMut(u32, &[u8])) {
+fn for_each_child<'a>(mut data: &'a [u8], mut f: impl FnMut(u32, &'a [u8])) {
     while let Some((id, size, hl)) = read_header(data) {
         if size == UNKNOWN_SIZE || hl + size as usize > data.len() {
             return;
@@ -289,6 +289,26 @@ fn for_each_child(mut data: &[u8], mut f: impl FnMut(u32, &[u8])) {
         f(id, &data[hl..hl + size as usize]);
         data = &data[hl + size as usize..];
     }
+}
+
+/// Find the next cluster start (a seek landed mid-file): how many bytes to drop, and whether a cluster starts there.
+/// If not, more data is needed.
+fn resync(data: &[u8]) -> (usize, bool) {
+    if data.starts_with(&ID_EBML.to_be_bytes()) {
+        return (0, true);
+    }
+    let pattern = ID_CLUSTER.to_be_bytes();
+    let mut from = 0;
+    while let Some(i) = data[from..].windows(4).position(|w| w == pattern).map(|i| i + from) {
+        let Some((_, size, hl)) = read_header(&data[i..]) else { return (i, false) };
+        // a real cluster starts with its timecode (or position/prev-size/CRC)
+        match read_header(&data[i + hl..]).map(|(cid, ..)| cid) {
+            Some(ID_TIMECODE | 0xA7 | 0xAB | 0xBF) if size > 8 => return (i, true),
+            None if data.len() - i < 24 => return (i, false), // need more bytes to validate
+            _ => from = i + 1,
+        }
+    }
+    (data.len() - data.len().min(3), false)
 }
 
 /// Watches a Matroska byte stream (from any starting offset) and reports subtitle cues.
@@ -310,12 +330,24 @@ impl MkvTap {
     pub fn feed(&mut self, mut chunk: &[u8]) {
         // skip the remainder of a large element (video/audio) without buffering it
         if self.skip > 0 {
-            let n = (self.skip as usize).min(chunk.len());
-            self.skip -= n as u64;
-            chunk = &chunk[n..];
+            let n = self.skip.min(chunk.len() as u64);
+            self.skip -= n;
+            chunk = &chunk[n as usize..];
         }
-        self.buf.extend_from_slice(chunk);
-        self.process();
+        if chunk.is_empty() {
+            return;
+        }
+        if self.buf.is_empty() {
+            // the usual case: parse in place, keep only an unfinished element for the next chunk
+            let used = self.process(chunk);
+            self.buf.extend_from_slice(&chunk[used..]);
+        } else {
+            let mut data = std::mem::take(&mut self.buf);
+            data.extend_from_slice(chunk);
+            let used = self.process(&data);
+            data.drain(..used);
+            self.buf = data;
+        }
         // never let the buffer grow without bound (e.g. garbage): resync instead
         if self.buf.len() > 4 * MAX_SUB_BLOCK as usize {
             self.buf.drain(..self.buf.len() - 4);
@@ -327,98 +359,69 @@ impl MkvTap {
         (timecode.max(0) as u128 * self.info.timecode_scale as u128 / 1_000_000) as u64
     }
 
-    fn process(&mut self) {
+    /// Handle every complete element in `data`; returns how many bytes are done with.
+    fn process(&mut self, data: &[u8]) -> usize {
+        let mut pos = 0;
         loop {
-            if !self.synced && !self.resync() {
-                return;
+            if !self.synced {
+                let (at, found) = resync(&data[pos..]);
+                pos += at;
+                if !found {
+                    return pos;
+                }
+                self.synced = true;
             }
-            let Some((id, size, hl)) = read_header(&self.buf) else {
-                if self.buf.len() >= 12 {
+            let rest = &data[pos..];
+            let Some((id, size, hl)) = read_header(rest) else {
+                if rest.len() >= 12 {
                     self.synced = false; // not a valid element header: lost track
+                    pos += 1;
                     continue;
                 }
-                return; // need more bytes
+                return pos; // need more bytes
             };
             match id {
                 // containers we walk into
-                ID_SEGMENT | ID_CLUSTER => {
-                    self.buf.drain(..hl);
-                }
+                ID_SEGMENT | ID_CLUSTER => pos += hl,
                 ID_TIMECODE | ID_SIMPLE_BLOCK | ID_BLOCK_GROUP if size != UNKNOWN_SIZE && size <= MAX_SUB_BLOCK => {
                     let total = hl + size as usize;
-                    if self.buf.len() < total {
-                        return; // wait for the whole (small) element
+                    if rest.len() < total {
+                        return pos; // wait for the whole (small) element
                     }
-                    let body: Vec<u8> = self.buf[hl..total].to_vec();
-                    self.buf.drain(..total);
+                    let body = &rest[hl..total];
+                    pos += total;
                     match id {
-                        ID_TIMECODE => self.cluster_tc = read_uint(&body),
-                        ID_SIMPLE_BLOCK => self.block(&body, None),
+                        ID_TIMECODE => self.cluster_tc = read_uint(body),
+                        ID_SIMPLE_BLOCK => self.block(body, None),
                         _ => {
                             let (mut block, mut duration) = (None, None);
-                            for_each_child(&body, |cid, data| match cid {
-                                ID_BLOCK => block = Some(data.to_vec()),
+                            for_each_child(body, |cid, data| match cid {
+                                ID_BLOCK => block = Some(data),
                                 ID_BLOCK_DURATION => duration = Some(read_uint(data)),
                                 _ => {}
                             });
                             if let Some(block) = block {
-                                self.block(&block, duration);
+                                self.block(block, duration);
                             }
                         }
                     }
                 }
                 _ if size == UNKNOWN_SIZE => {
                     self.synced = false; // unexpected unknown-size element
+                    pos += 1;
                 }
                 _ => {
                     // anything else (large blocks, cues, tags, …): skip it
                     let total = hl as u64 + size;
-                    if (self.buf.len() as u64) >= total {
-                        self.buf.drain(..total as usize);
+                    if rest.len() as u64 >= total {
+                        pos += total as usize;
                     } else {
-                        self.skip = total - self.buf.len() as u64;
-                        self.buf.clear();
-                        return;
+                        self.skip = total - rest.len() as u64;
+                        return data.len();
                     }
                 }
             }
         }
-    }
-
-    /// Find the next cluster start (a seek landed mid-file). Returns false if more data is needed.
-    fn resync(&mut self) -> bool {
-        if self.buf.starts_with(&ID_EBML.to_be_bytes()) {
-            self.synced = true;
-            return true;
-        }
-        let pattern = ID_CLUSTER.to_be_bytes();
-        let mut from = 0;
-        while let Some(i) = self.buf[from..].windows(4).position(|w| w == pattern).map(|i| i + from) {
-            match read_header(&self.buf[i..]) {
-                Some((_, size, hl)) => {
-                    // a real cluster starts with its timecode (or position/prev-size/CRC)
-                    match read_header(&self.buf[i + hl..]).map(|(cid, ..)| cid) {
-                        Some(ID_TIMECODE | 0xA7 | 0xAB | 0xBF) if size > 8 => {
-                            self.buf.drain(..i);
-                            self.synced = true;
-                            return true;
-                        }
-                        None if self.buf.len() - i < 24 => {
-                            self.buf.drain(..i);
-                            return false; // need more bytes to validate
-                        }
-                        _ => from = i + 1,
-                    }
-                }
-                None => {
-                    self.buf.drain(..i);
-                    return false;
-                }
-            }
-        }
-        let keep = self.buf.len().min(3);
-        self.buf.drain(..self.buf.len() - keep);
-        false
     }
 
     fn block(&mut self, data: &[u8], duration: Option<u64>) {
@@ -518,6 +521,21 @@ mod tests {
         let mut tap = MkvTap::new(info, Box::new(move |n, s, _, _| sink.lock().unwrap().push((n, s))));
         tap.feed(&file[cluster_at - 37..]); // a seek landed a little before the cluster
         assert_eq!(*out.lock().unwrap(), vec![(0, 11_000), (1, 12_000)]);
+    }
+
+    #[test]
+    fn recovers_after_garbage_between_clusters() {
+        let file = sample_file();
+        let cluster_at = file.windows(4).position(|w| w == ID_CLUSTER.to_be_bytes()).unwrap();
+        let bytes = [&file[..], &[0u8; 500], &file[cluster_at..]].concat();
+        for chunk in [64, 4096, 1 << 20] {
+            let info = Arc::new(parse_mkv_header(&bytes).unwrap());
+            let count = Arc::new(Mutex::new(0));
+            let sink = count.clone();
+            let mut tap = MkvTap::new(info, Box::new(move |_, _, _, _| *sink.lock().unwrap() += 1));
+            bytes.chunks(chunk).for_each(|c| tap.feed(c));
+            assert_eq!(*count.lock().unwrap(), 4, "chunk size {chunk}");
+        }
     }
 
     #[test]

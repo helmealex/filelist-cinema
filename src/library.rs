@@ -2,7 +2,7 @@
 //! piece-aware reading of files that may still be downloading.
 
 use std::collections::{HashMap, HashSet};
-use std::io::SeekFrom;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
@@ -12,7 +12,6 @@ use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use futures_util::Stream;
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::qbit::Qbit;
 use crate::torrent::{parse_layout, Layout};
@@ -375,23 +374,21 @@ impl Library {
         self.save();
     }
 
+    /// One of a finished download's files (only that file is copied, not the whole entry).
+    fn find_completed_file(&self, id: &str, wanted: impl Fn(&Value) -> bool) -> Option<Value> {
+        let entries = self.entries.read().unwrap();
+        let entry = entries.get(id).filter(|e| e["done"] == json!(true))?;
+        ["videos", "subtitles"].iter().filter_map(|k| entry[*k].as_array()).flatten().find(|f| wanted(f)).cloned()
+    }
+
     /// A file of a finished download, by its index in the torrent.
     fn completed_file(&self, id: &str, index: u64) -> Option<Value> {
-        let entry = self.completed(id)?;
-        ["videos", "subtitles"]
-            .iter()
-            .flat_map(|k| entry[*k].as_array().cloned().unwrap_or_default())
-            .find(|f| f["index"].as_u64() == Some(index))
+        self.find_completed_file(id, |f| f["index"].as_u64() == Some(index))
     }
 
     /// Where a finished download's file is on disk (by its path inside the torrent).
     fn completed_disk(&self, id: &str, name: &str) -> Option<PathBuf> {
-        let entry = self.completed(id)?;
-        ["videos", "subtitles"]
-            .iter()
-            .flat_map(|k| entry[*k].as_array().cloned().unwrap_or_default())
-            .find(|f| f["path"] == name)
-            .and_then(|f| f["disk"].as_str().map(PathBuf::from))
+        self.find_completed_file(id, |f| f["path"] == name).and_then(|f| f["disk"].as_str().map(PathBuf::from))
     }
 
     /// The library as known from library.json, before qBittorrent has answered (shown instantly at startup).
@@ -609,9 +606,11 @@ impl Library {
             file: TorrentFile,
             pos: u64,
             end: u64,
-            handle: Option<tokio::fs::File>,
+            handle: Option<std::fs::File>,
+            /// The download is finished: no need to check the pieces of every chunk
+            complete: bool,
         }
-        let state = State { lib: self, file, pos: start, end, handle: None };
+        let state = State { lib: self, file, pos: start, end, handle: None, complete: false };
         futures_util::stream::unfold(state, |mut s| async move {
             if s.pos > s.end {
                 return None;
@@ -619,37 +618,45 @@ impl Library {
             let chunk_end = s.end.min(s.pos + CHUNK - 1);
             let result: Result<Bytes> = async {
                 // finished downloads: the path saved in library.json, no need to ask qBittorrent
-                let completed = s.lib.completed_disk(&s.file.id, &s.file.name);
-                let info = match completed {
-                    Some(_) => None,
-                    None => Some(s.lib.wait_for_range(&s.file, s.pos, chunk_end).await?),
-                };
-                if s.handle.is_none() {
-                    let path = match (completed, &info) {
-                        (Some(path), _) => path,
-                        (None, Some(info)) => resolve_disk_path(info, &s.file.name)
+                let mut info = None;
+                let mut completed = None;
+                if !s.complete {
+                    completed = s.lib.completed_disk(&s.file.id, &s.file.name);
+                    s.complete = completed.is_some();
+                    if !s.complete {
+                        info = Some(s.lib.wait_for_range(&s.file, s.pos, chunk_end).await?);
+                    }
+                }
+                let path = match (&s.handle, completed, &info) {
+                    (Some(_), ..) => None,
+                    (None, Some(path), _) => Some(path),
+                    (None, None, Some(info)) => Some(
+                        resolve_disk_path(info, &s.file.name)
                             .await
                             .with_context(|| format!("File not found on disk yet: {}", s.file.name))?,
-                        (None, None) => unreachable!("info is fetched when the file is not finished"),
+                    ),
+                    (None, None, None) => unreachable!("info is fetched when the file is not finished"),
+                };
+                // plain blocking reads into the buffer that is sent: no second copy and no zeroing first
+                let (handle, pos, len) = (s.handle.take(), s.pos, chunk_end - s.pos + 1);
+                let (handle, buf) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                    let mut f = match (handle, path) {
+                        (Some(f), _) => f,
+                        (None, path) => {
+                            let mut f = std::fs::File::open(path.unwrap_or_default())?;
+                            f.seek(SeekFrom::Start(pos))?;
+                            f
+                        }
                     };
-                    let mut f = tokio::fs::File::open(path).await?;
-                    f.seek(SeekFrom::Start(s.pos)).await?;
-                    s.handle = Some(f);
-                }
-                let f = s.handle.as_mut().expect("opened above");
-                let mut buf = vec![0u8; (chunk_end - s.pos + 1) as usize];
-                let mut filled = 0;
-                while filled < buf.len() {
-                    let n = f.read(&mut buf[filled..]).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    filled += n;
-                }
-                if filled == 0 {
+                    let mut buf = Vec::with_capacity(len as usize);
+                    (&mut f).take(len).read_to_end(&mut buf)?;
+                    Ok((f, buf))
+                })
+                .await??;
+                s.handle = Some(handle);
+                if buf.is_empty() {
                     return Err(anyhow!("Unexpected end of file"));
                 }
-                buf.truncate(filled);
                 Ok(Bytes::from(buf))
             }
             .await;

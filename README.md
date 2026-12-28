@@ -17,18 +17,26 @@ How the exe behaves:
 
 ## Browsing and FileList's hourly limit
 
-FileList blocks an account for about an hour when it opens too many pages. To stay under that, the home rows and *All videos* come from a local catalog, `data/catalog.json`, instead of live FileList pages:
-- **First run:** the app fetches the newest 200 titles of each video category (4 pages each) in the background, at most one page a minute. Rows that aren't in the catalog yet still load live from FileList.
-- **After that:** every 15 minutes it checks FileList's newest uploads (usually a single page) and adds new titles. The catalog keeps the newest 1,000 titles per category.
-- **Searches** still ask FileList, and what they find is added to the catalog. When FileList is blocking the account, searches and rows fall back to what the catalog has.
-- **While a video plays,** the catalog sync waits.
+FileList blocks an account for about an hour when it opens too many pages. To stay under that, the home rows and *All videos* come from a local SQLite database, `data/movies.db`, instead of live FileList pages. Every title you see while browsing or searching is saved there and kept:
+- **First run:** the app fetches the newest 200 titles of each video category (4 pages each) in the background, at most one page a minute. A row that isn't in the database yet is loaded from FileList once.
+- **After that:** every 15 minutes it checks FileList's newest uploads (usually a single page) and adds new titles. The newest page of each category is fetched again every 12 hours for its seeder counts; counts older than a day are hidden.
+- **Searches** still ask FileList, and what they find is added to the database. When FileList is blocking the account, searches and rows fall back to what the database has.
+- **Refreshing the page** doesn't ask FileList again: a row is fetched at most once before the database has it, even if the page is closed or refreshed meanwhile.
+- **Hourly budget:** requests are counted (`data/filelist-usage.json`, kept across restarts). The background sync stops at 50 an hour, and browsing and searches use the database after 90. When FileList blocks the account, the app doesn't contact it for an hour, even after a restart.
+- **While a video plays,** the background sync waits.
+
+## Recommended for the TV
+
+A blue **✓ TV** on a movie, and **✓ Recommended for TV** on a version, means an LG C3 (webOS 23) should play it directly, so the server doesn't have to convert it. Recommended versions are listed first and selected when you open a movie.
+
+It is judged from the release name and size: 720p to 4K, H.264 or HEVC/AV1/VP9, with Dolby Digital (Plus) or AAC audio. Remuxes, full discs, DTS and TrueHD audio, very large files, and names that don't state the formats are not marked. The rules are in `playsOnTv` in `public/app.js`.
 
 ## Watching
 
 - **Auto quality** (the default) checks what the device can decode and how fast the connection is (measured once every 15 minutes):
   - **Original:** the file is played as-is, with normal seeking.
   - **Original (converted):** used when the device can't decode the audio (TrueHD, DTS, AC3…). Only the audio is converted; the video is copied untouched, including HEVC/4K on devices that support it.
-  - **Reduced quality:** 1080p 8 Mbit/s, 720p 4 or 2 Mbit/s, or 480p 1 Mbit/s, for slow Wi-Fi or devices that can't decode the video. It's served as **HLS**, so seeking is normal, and segments are produced just ahead of playback. It uses **Intel Quick Sync** on the GPU when available (HDR is tone-mapped to SDR), with libx264 on the CPU as the fallback.
+  - **Reduced quality:** 1080p 8 Mbit/s, 720p 4 or 2 Mbit/s, or 480p 1 Mbit/s, for slow Wi-Fi or devices that can't decode the video. It's served as **HLS**, so seeking is normal, and segments are produced just ahead of playback. It uses **Intel Quick Sync** on the GPU when available (HDR is tone-mapped to SDR), or **VA-API** on Linux, with libx264 on the CPU as the fallback. On Linux, the CPU decodes what the graphics chip can't (and tone-maps HDR) while the chip encodes. Converting pauses when it is about 90 seconds ahead of the player (Linux). Without a GPU encoder on a 2-core CPU, automatic quality stays at 720p or below.
 - **Resume:** the position is saved on the server, so you can stop on the PC and continue on the TV.
 - **While a video plays on any device,** unfinished downloads are stopped and background work pauses, so playback has the disk and the network to itself. The downloads start again about 30 seconds after the last video stops or is paused (downloads you stopped yourself in qBittorrent stay stopped).
 - **TV remote:**
@@ -52,13 +60,13 @@ Romanian is picked automatically when available. *Sync −/+* fixes timing; the 
 
 ## Building
 
-You need Rust (rustup, GNU toolchain) and MinGW-w64 binutils, for `dlltool`:
+You need Rust (rustup, GNU toolchain) and MinGW-w64, for `dlltool` and for `gcc`, which compiles the built-in SQLite:
 
 ```powershell
 winget install Rustlang.Rustup
 rustup toolchain install 1.99.0-x86_64-pc-windows-gnu --profile minimal
 rustup default 1.99.0-x86_64-pc-windows-gnu
-# MinGW-w64 from WinLibs, unpacked to %LOCALAPPDATA%\flc-tools\mingw64 (provides dlltool)
+# MinGW-w64 from WinLibs, unpacked to %LOCALAPPDATA%\flc-tools\mingw64 (provides dlltool and gcc)
 powershell -ExecutionPolicy Bypass -File build.ps1   # → FileListCinema.exe with icon and version info
 ```
 
@@ -72,14 +80,14 @@ powershell -ExecutionPolicy Bypass -File build.ps1   # → FileListCinema.exe wi
 | `src/main.rs` | Startup, shared state, single instance, browser launch |
 | `src/routes.rs` | HTTP API, media endpoints, viewer tracking (downloads stop during playback, media log) |
 | `src/filelist.rs` | FileList website login + scraping, or the passkey API; movie-only filter |
-| `src/catalog.rs` | Local catalog of FileList titles (`data/catalog.json`) and its background sync |
+| `src/catalog.rs` | Local database of FileList titles (`data/movies.db`) and its background sync |
 | `src/qbit.rs` | qBittorrent Web API client, throttling, settings |
 | `src/library.rs`, `src/torrent.rs` | Downloads, progress from verified pieces, piece-aware streaming |
-| `src/media.rs` | ffprobe (cached), Quick Sync/libx264, converted streams, HLS sessions |
+| `src/media.rs` | ffprobe (cached), Quick Sync/VA-API/libx264, converted streams, HLS sessions |
 | `src/subtitles.rs`, `src/opensubs.rs` | Subtitle sources, extraction queue, OpenSubtitles |
 | `src/posters.rs` | IMDb posters and title info (cached) |
 | `public/` | Web UI (HTML/CSS/JS) |
 
 ## Notes
-- **Diagnostics:** playback problems from any device are logged to `data/media.log`.
+- **Diagnostics:** playback problems from any device are logged to `data/media.log` (over 5 MB, it is moved to `media.old.log` at the next start).
 - **qBittorrent settings:** connection settings (port, limits, queueing) are configured in qBittorrent itself.

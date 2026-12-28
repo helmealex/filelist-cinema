@@ -163,6 +163,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
   font-size: 11px; font-weight: 700; letter-spacing: 0.5px; color: var(--text-2);
 }
 .tag.red { border-color: var(--red); background: var(--red); color: #fff; }
+.tag.tv { border-color: #2f7de1; background: #2f7de1; color: #fff; }
 .tag.green { border-color: var(--green); color: var(--green); }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 
@@ -212,6 +213,7 @@ body.no-hero .rows { margin-top: 0; padding-top: 96px; }
   background: rgba(0, 0, 0, 0.72); color: #fff; backdrop-filter: blur(4px);
 }
 .card .badge.free { background: var(--green); color: #04210d; }
+.card .badge.tv { background: #2f7de1; color: #fff; }
 .card .badge.k4 { background: #fff; color: #000; }
 .card .owned {
   margin-left: auto; width: 22px; height: 22px; border-radius: 50%;

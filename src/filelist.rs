@@ -1,6 +1,8 @@
 //! FileList: website login + browse.php scraping, or the official API (username + passkey).
 
-use std::sync::LazyLock;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -12,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::util::{decode_html_entities, format_bytes};
+use crate::util::{decode_html_entities, format_bytes, now_ms};
 
 const BASE: &str = "https://filelist.io";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
@@ -85,21 +87,103 @@ pub fn is_wanted(m: &Movie, cats: &[u32]) -> bool {
     }
 }
 
+/// Pages an open browser may ask FileList for in an hour, all together; after that the local catalog answers.
+/// FileList doesn't publish its limit, so this is a cautious guess.
+const MAX_PER_HOUR: usize = 90;
+/// The background catalog fill stops earlier, leaving room for searches and downloads.
+const MAX_PER_HOUR_BACKGROUND: usize = 50;
+const HOUR_MS: u64 = 60 * 60 * 1000;
+
+/// Requests sent to FileList in the last hour and its hourly block, saved to data/filelist-usage.json: restarting
+/// the app must not start over while the site is still counting (or refusing) requests.
+pub struct Usage {
+    path: PathBuf,
+    data: StdMutex<UsageData>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct UsageData {
+    username: String,
+    /// When each request was sent (ms since the epoch), oldest first
+    requests: VecDeque<u64>,
+    blocked_until: u64,
+}
+
+impl Usage {
+    pub fn load(path: PathBuf) -> Arc<Usage> {
+        let data = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        Arc::new(Usage { path, data: StdMutex::new(data) })
+    }
+
+    /// The limit counts per account.
+    fn for_account(&self, username: &str) {
+        let mut data = self.data.lock().unwrap();
+        if data.username != username {
+            *data = UsageData { username: username.to_string(), ..Default::default() };
+        }
+    }
+
+    fn save(&self, data: &UsageData) {
+        let _ = std::fs::write(&self.path, serde_json::to_string(data).unwrap_or_default());
+    }
+
+    /// Count a request that is about to be sent.
+    fn count(&self) {
+        let mut data = self.data.lock().unwrap();
+        let now = now_ms();
+        data.requests.retain(|t| now.saturating_sub(*t) < HOUR_MS);
+        data.requests.push_back(now);
+        self.save(&data);
+    }
+
+    fn block(&self, wait: Duration) {
+        let mut data = self.data.lock().unwrap();
+        data.blocked_until = now_ms() + wait.as_millis() as u64;
+        self.save(&data);
+    }
+
+    fn check_blocked(&self) -> Result<()> {
+        let left = self.data.lock().unwrap().blocked_until.saturating_sub(now_ms());
+        if left > 0 {
+            bail!("{} (the app will try again in {} min)", rate_limit_error(), left.div_ceil(60_000));
+        }
+        Ok(())
+    }
+
+    fn last_hour(&self) -> usize {
+        let now = now_ms();
+        self.data.lock().unwrap().requests.iter().filter(|t| now.saturating_sub(**t) < HOUR_MS).count()
+    }
+
+    /// Whether a page somebody is waiting for may still be asked for.
+    pub fn check_budget(&self) -> Result<()> {
+        if self.last_hour() >= MAX_PER_HOUR {
+            bail!("The app is pausing its FileList requests to stay under the site's hourly limit; try again in a few minutes");
+        }
+        Ok(())
+    }
+
+    pub fn background_allowed(&self) -> bool {
+        self.last_hour() < MAX_PER_HOUR_BACKGROUND
+    }
+}
+
 pub enum FileList {
     Web(WebClient),
     Api(ApiClient),
 }
 
 impl FileList {
-    pub fn create(username: &str, password: &str, passkey: &str) -> Result<FileList> {
+    pub fn create(username: &str, password: &str, passkey: &str, usage: &Arc<Usage>) -> Result<FileList> {
         if username.trim().is_empty() {
             bail!("FILELIST_USERNAME is missing from .env");
         }
         if !password.is_empty() {
-            return Ok(FileList::Web(WebClient::new(username, password)));
+            return Ok(FileList::Web(WebClient::new(username, password, usage.clone())));
         }
         if !passkey.trim().is_empty() {
-            return Ok(FileList::Api(ApiClient::new(username, passkey)));
+            return Ok(FileList::Api(ApiClient::new(username, passkey, usage.clone())));
         }
         bail!("Set FILELIST_PASSWORD (website login) or FILELIST_PASSKEY (API) in .env")
     }
@@ -153,6 +237,7 @@ pub struct WebClient {
     username: String,
     password: String,
     session: Mutex<Session>,
+    usage: Arc<Usage>,
 }
 
 struct Session {
@@ -197,12 +282,19 @@ fn rate_limit_error() -> String {
 }
 
 impl WebClient {
-    fn new(username: &str, password: &str) -> Self {
+    fn new(username: &str, password: &str, usage: Arc<Usage>) -> Self {
+        usage.for_account(username);
         WebClient {
+            usage,
             username: username.to_string(),
             password: password.to_string(),
             session: Mutex::new(Session { http: http_client(), logged_in: false, blocked: None }),
         }
+    }
+
+    fn rate_limited(&self, session: &mut Session) -> anyhow::Error {
+        self.usage.block(LIMIT_WAIT);
+        session.block(LIMIT_WAIT, rate_limit_error())
     }
 
     pub async fn login(&self) -> Result<()> {
@@ -211,19 +303,22 @@ impl WebClient {
     }
 
     async fn login_locked(&self, session: &mut Session) -> Result<()> {
+        self.usage.check_blocked()?;
         session.check_blocked()?;
         // fresh cookie jar for every login
         session.http = http_client();
         session.logged_in = false;
+        self.usage.count();
         let html = session.http.get(format!("{BASE}/login.php")).send().await?.text().await?;
         if is_rate_limited(&html) {
-            return Err(session.block(LIMIT_WAIT, rate_limit_error()));
+            return Err(self.rate_limited(session));
         }
         let (action, mut fields) = parse_login_form(&html)
             .ok_or_else(|| anyhow!("Could not find the login form on filelist.io (site layout changed or blocked)."))?;
         set_field(&mut fields, "username", &self.username);
         set_field(&mut fields, "password", &self.password);
         let url = Url::parse(BASE)?.join(&action)?;
+        self.usage.count();
         let html = session
             .http
             .post(url)
@@ -235,7 +330,7 @@ impl WebClient {
             .text()
             .await?;
         if is_rate_limited(&html) {
-            return Err(session.block(LIMIT_WAIT, rate_limit_error()));
+            return Err(self.rate_limited(session));
         }
         if !is_logged_in(&html) {
             return Err(session.block(LOGIN_RETRY_WAIT, format!("FileList login failed: {}", login_error(&html))));
@@ -247,6 +342,7 @@ impl WebClient {
     /// A logged-in HTTP client (logging in first if needed).
     async fn client(&self, force_login: bool) -> Result<reqwest::Client> {
         let mut session = self.session.lock().await;
+        self.usage.check_blocked()?;
         session.check_blocked()?;
         if force_login || !session.logged_in {
             self.login_locked(&mut session).await?;
@@ -256,9 +352,10 @@ impl WebClient {
 
     /// A page from the site, or the hourly-limit error (which also stops further requests for a while).
     async fn get_text(&self, http: reqwest::Client, url: Url) -> Result<String> {
+        self.usage.count();
         let html = http.get(url).send().await?.text().await?;
         if is_rate_limited(&html) {
-            return Err(self.session.lock().await.block(LIMIT_WAIT, rate_limit_error()));
+            return Err(self.rate_limited(&mut *self.session.lock().await));
         }
         Ok(html)
     }
@@ -288,11 +385,13 @@ impl WebClient {
     async fn download(&self, id: &str) -> Result<Vec<u8>> {
         let url = format!("{BASE}/download.php?id={}", urlencode(id));
         for attempt in 0..2 {
-            let res = self.client(attempt > 0).await?.get(&url).send().await?;
+            let http = self.client(attempt > 0).await?;
+            self.usage.count();
+            let res = http.get(&url).send().await?;
             let is_html = res.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("text/html"));
             if is_html {
                 if is_rate_limited(&res.text().await.unwrap_or_default()) {
-                    return Err(self.session.lock().await.block(LIMIT_WAIT, rate_limit_error()));
+                    return Err(self.rate_limited(&mut *self.session.lock().await));
                 }
                 continue; // logged out: log in again and retry
             }
@@ -447,17 +546,20 @@ pub struct ApiClient {
     username: String,
     passkey: String,
     http: reqwest::Client,
+    usage: Arc<Usage>,
 }
 
 impl ApiClient {
-    fn new(username: &str, passkey: &str) -> Self {
-        ApiClient { username: username.into(), passkey: passkey.trim().into(), http: http_client() }
+    fn new(username: &str, passkey: &str, usage: Arc<Usage>) -> Self {
+        usage.for_account(username);
+        ApiClient { usage, username: username.into(), passkey: passkey.trim().into(), http: http_client() }
     }
 
     async fn call(&self, params: &[(&str, &str)]) -> Result<Value> {
         let mut all: Vec<(&str, &str)> = vec![("username", &self.username), ("passkey", &self.passkey)];
         all.extend_from_slice(params);
         let url = Url::parse_with_params(&format!("{BASE}/api.php"), &all)?;
+        self.usage.count();
         let res = self.http.get(url).send().await?;
         let status = res.status();
         let data: Value = res.json().await.unwrap_or(Value::Null);
@@ -504,6 +606,7 @@ impl ApiClient {
 
     async fn download(&self, id: &str) -> Result<Vec<u8>> {
         let url = Url::parse_with_params(&format!("{BASE}/download.php"), [("id", id), ("passkey", self.passkey.as_str())])?;
+        self.usage.count();
         let res = self.http.get(url).send().await?;
         let is_html = res.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("text/html"));
         if !res.status().is_success() || is_html {
@@ -557,6 +660,22 @@ mod tests {
         assert!(fields.contains(&("validator".into(), "abc".into())));
         assert!(fields.contains(&("unlock".into(), "1".into())));
         assert!(!fields.iter().any(|(k, _)| k == "other"));
+    }
+
+    #[test]
+    fn usage_survives_a_restart() {
+        let path = std::env::temp_dir().join(format!("flc-usage-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let usage = Usage::load(path.clone());
+        usage.for_account("me");
+        (0..MAX_PER_HOUR).for_each(|_| usage.count());
+        usage.block(LIMIT_WAIT);
+        let usage = Usage::load(path.clone());
+        usage.for_account("me");
+        assert!(usage.check_budget().is_err() && usage.check_blocked().is_err() && !usage.background_allowed());
+        usage.for_account("someone else");
+        assert!(usage.check_budget().is_ok() && usage.check_blocked().is_ok());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

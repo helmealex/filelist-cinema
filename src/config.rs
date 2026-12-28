@@ -222,6 +222,20 @@ pub fn tokio_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Co
     cmd
 }
 
+/// Freeze or continue a helper process. Returns false if it's not possible (already exited, or on Windows).
+#[cfg(unix)]
+pub fn suspend_process(child: &tokio::process::Child, suspend: bool) -> bool {
+    // id() is None once the process has been waited for, so the pid can't belong to another process
+    let Some(pid) = child.id() else { return false };
+    // SAFETY: plain system call on our own child process
+    unsafe { libc::kill(pid as libc::pid_t, if suspend { libc::SIGSTOP } else { libc::SIGCONT }) == 0 }
+}
+
+#[cfg(not(unix))]
+pub fn suspend_process(_child: &tokio::process::Child, _suspend: bool) -> bool {
+    false
+}
+
 fn works(cmd: &str) -> bool {
     quiet_command(cmd)
         .arg("-version")

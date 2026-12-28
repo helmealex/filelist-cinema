@@ -67,6 +67,36 @@ function releaseTags(name = '', category = '') {
   return tags;
 }
 const qualityBadge = (name) => releaseTags(name).find((t) => ['4K', '1080p', '720p'].includes(t)) || null;
+/**
+ * Should the TV (LG C3, webOS 23) play this release as it is, without the server converting anything? Judged from
+ * the release name, so a name that doesn't state both the video and the audio format is never recommended.
+ * Formats: https://webostv.developer.lge.com/develop/specifications/video-audio-230
+ */
+function playsOnTv(m) {
+  const n = ` ${String(m.name).replace(/[._]/g, ' ')} `;
+  const has = (re) => re.test(n);
+  const hevc = has(/\b([xh] ?265|HEVC)\b/i);
+  const modern = hevc || has(/\b(AV1|VP9)\b/i);
+  const h264 = has(/\b[xh] ?264\b/i);
+  const quality = qualityBadge(m.name);
+  if (!quality || !(modern || h264)) return false;
+  if (!modern && (quality === '4K' || has(/\b(10 ?-?bit|Hi10P?)\b/i))) return false; // 10-bit H.264 isn't supported
+  // Audio: Dolby Digital (Plus) or AAC. DTS depends on the TV model; the others aren't supported.
+  if (!has(/[ -](DDPA?|DD\+|E-?AC-?3|AC-?3|AAC)(?=[ \d-])|[ -]DD ?\d/i)) return false;
+  if (has(/\b(DTS|TrueHD|FLAC|L?PCM|Opus)/i)) return false;
+  // Untouched discs, 3D, and Dolby Vision without an HDR10 layer to fall back on
+  if (['20', '25', '26'].includes(String(m.categoryId)) || has(/\b(Remux|BDMV|ISO|3D|H-?SBS|H-?OU)\b/i)) return false;
+  if (has(/\b(DV|DoVi|Dolby Vision)\b/i) && !has(/\bHDR/i)) return false;
+  // Too large means too high a bitrate for the TV (a season pack's size says nothing about one episode)
+  const pack = has(/\bS\d{1,2}\b(?! ?E\d)|\bSeason \d|\bComplete\b/i);
+  const size = String(m.size || '').replace(',', '.').match(/^([\d.]+)\s*(TB|GB)/i);
+  const gb = size ? Number(size[1]) * (/TB/i.test(size[2]) ? 1024 : 1) : 0;
+  return pack || gb <= (modern ? 45 : 25);
+}
+/** Worth downloading for the TV: it plays there directly and somebody is sharing it. */
+const recommendedForTv = (m) => m.seeders !== 0 && playsOnTv(m);
+const TV_TAG = '<span class="tag tv">✓ Recommended for TV</span>';
+
 const QUALITY_RANK = { '4K': 3, '1080p': 2, '720p': 1 };
 const qualityRank = (m) => QUALITY_RANK[qualityBadge(m.name)] || 0;
 
@@ -85,7 +115,7 @@ function rememberMovie(m) {
   return key;
 }
 
-/** All known releases of the same movie, best first (downloaded, then quality, then seeders). */
+/** All known releases of the same movie, best first (downloaded, recommended for the TV, quality, seeders). */
 function releasesOf(id) {
   const m = state.movies.get(id);
   if (!m) return [];
@@ -96,6 +126,7 @@ function releasesOf(id) {
     .sort(
       (a, b) =>
         Number(state.downloads.has(b.id)) - Number(state.downloads.has(a.id)) ||
+        Number(recommendedForTv(b)) - Number(recommendedForTv(a)) ||
         qualityRank(b) - qualityRank(a) ||
         (b.seeders || 0) - (a.seeders || 0),
     );
@@ -182,18 +213,21 @@ function card(m, { watched, grouped } = {}) {
   const { title, year } = parseReleaseName(m.name);
   const releases = grouped ? releasesOf(m.id) : [m];
   const q = qualityBadge(releases.reduce((best, r) => (qualityRank(r) > qualityRank(best) ? r : best), m).name);
+  const forTv = grouped ? releases.find(recommendedForTv) : null;
+  const tvQuality = forTv && qualityBadge(forTv.name);
   const freeleech = releases.some((r) => r.freeleech);
   const seeders = releases.some((r) => r.seeders != null) ? releases.reduce((sum, r) => sum + (r.seeders || 0), 0) : null;
   const el = document.createElement('button');
   el.type = 'button';
   el.className = 'card';
   el.dataset.id = m.id;
-  el.setAttribute('aria-label', `${title}${year ? ` (${year})` : ''}`);
+  el.setAttribute('aria-label', `${title}${year ? ` (${year})` : ''}${forTv ? `, recommended for TV in ${tvQuality}` : ''}`);
   el.innerHTML = `
     <div class="poster">
       <img class="loading" loading="lazy" alt="" src="${esc(posterUrl(m))}" />
       <div class="badges">
         ${q ? `<span class="badge ${q === '4K' ? 'k4' : ''}">${q}</span>` : ''}
+        ${forTv ? `<span class="badge tv" title="Recommended for your TV">✓ TV${tvQuality !== q ? ` ${tvQuality}` : ''}</span>` : ''}
         ${freeleech ? '<span class="badge free">FREE</span>' : ''}
         <span class="owned hidden" title="Downloaded">${ICON_CHECK}</span>
       </div>
@@ -402,6 +436,7 @@ function showHero(i, instant = false) {
     $('#heroMeta').innerHTML = [
       m.seeders != null ? `<span class="match">${m.seeders} seeders</span>` : '',
       year ? `<span>${year}</span>` : '',
+      recommendedForTv(m) ? TV_TAG : '',
       ...tags.map((t) => `<span class="tag ${t === '4K' ? 'red' : ''}">${esc(t)}</span>`),
       m.size ? `<span>${esc(m.size)}</span>` : '',
     ].join('');
@@ -604,9 +639,11 @@ function selectRelease(id) {
     m.size ? `<span>${esc(m.size)}</span>` : '',
     m.freeleech ? '<span class="tag green">FREELEECH</span>' : '',
   ].join('');
-  $('#detailsTags').innerHTML = releaseTags(m.name, m.category)
-    .map((t) => `<span class="tag ${t === '4K' ? 'red' : ''}">${esc(t)}</span>`)
-    .join('');
+  $('#detailsTags').innerHTML =
+    (recommendedForTv(m) ? TV_TAG : '') +
+    releaseTags(m.name, m.category)
+      .map((t) => `<span class="tag ${t === '4K' ? 'red' : ''}">${esc(t)}</span>`)
+      .join('');
   $('#detailsDesc').textContent = m.description || '';
   $('#detailsCategory').textContent = m.category || '–';
   $('#detailsSwarm').textContent = m.seeders != null ? `${m.seeders} seeding · ${m.leechers ?? 0} downloading` : '–';
@@ -630,7 +667,7 @@ function renderVersions() {
       const status = dl ? (dl.done ? '✓ Downloaded' : `⬇ ${pct(dl.progress)}`) : '';
       return `
         <button type="button" class="version ${r.id === id ? 'selected' : ''}" data-id="${esc(r.id)}" title="${esc(r.name)}">
-          <span class="v-tags">${tags.map((t) => `<span class="tag ${t === '4K' ? 'red' : ''}">${esc(t)}</span>`).join('') || '<span class="tag">SD</span>'}${
+          <span class="v-tags">${recommendedForTv(r) ? TV_TAG : ''}${tags.map((t) => `<span class="tag ${t === '4K' ? 'red' : ''}">${esc(t)}</span>`).join('') || '<span class="tag">SD</span>'}${
             r.freeleech ? '<span class="tag green">FREE</span>' : ''
           }</span>
           <span class="v-size">${esc(r.size || '')}</span>
@@ -1017,7 +1054,10 @@ async function autoQuality(p) {
   const videoOk = !info.videoCodec || DEVICE_CAPS.video.includes(info.videoCodec);
   const audioCodec = info.audio?.[0]?.codec;
   const audioOk = !audioCodec || DEVICE_CAPS.audio.includes(audioCodec) || ['vorbis', 'opus'].includes(audioCodec);
-  const presets = Object.entries(state.config.quality).sort((a, b) => b[1].mbps - a[1].mbps);
+  // the server says how large a picture it can convert in real time
+  const presets = Object.entries(state.config.quality)
+    .filter(([, pr]) => pr.height <= (state.config.autoMaxHeight || Infinity))
+    .sort((a, b) => b[1].mbps - a[1].mbps);
   const bestPreset = () => (presets.find(([, pr]) => !mbps || pr.mbps <= mbps * 0.6) || presets[presets.length - 1])[0];
   let q;
   if (fits && videoOk) q = audioOk ? 'original' : 'remux';

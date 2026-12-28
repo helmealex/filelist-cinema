@@ -1,11 +1,11 @@
-//! ffmpeg/ffprobe: probing (cached), choosing an encoder (Intel Quick Sync or libx264), converted streams
+//! ffmpeg/ffprobe: probing (cached), choosing an encoder (Intel Quick Sync, VA-API or libx264), converted streams
 //! (fragmented MP4) and HLS for reduced-quality playback with normal seeking.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -22,6 +22,10 @@ use crate::config::tokio_command;
 use crate::livesubs::LiveCues;
 
 pub const HLS_SEGMENT_SECONDS: u32 = 6;
+/// The HLS converter is suspended once it is this many segments ahead of the player (90 s), so it doesn't keep the
+/// CPU busy and fill the disk with a movie nobody may finish watching; it continues when the lead shrinks.
+const HLS_MAX_LEAD: u32 = 15;
+const HLS_MIN_LEAD: u32 = 10;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Preset {
@@ -86,16 +90,26 @@ impl Drop for AliveGuard {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Encoder {
+    /// Intel Quick Sync (Windows)
     Qsv,
+    /// The GPU through VA-API (Linux)
+    Vaapi,
     X264,
+}
+
+/// A working GPU encoder.
+#[derive(Clone, Debug)]
+enum Gpu {
+    Qsv,
+    Vaapi { device: String },
 }
 
 pub struct Media {
     pub ffmpeg: Option<String>,
     pub ffprobe: Option<String>,
     probes: StdMutex<HashMap<String, Probe>>,
-    qsv: AtomicBool,
-    qsv_failed: StdMutex<std::collections::HashSet<String>>, // files Quick Sync could not handle
+    gpu: OnceLock<Gpu>, // set if a GPU encoder works here
+    gpu_failed: StdMutex<std::collections::HashSet<String>>, // files the GPU could not handle
     hls_root: PathBuf,
     sessions: Mutex<HashMap<String, Arc<HlsSession>>>,
     live: Arc<LiveCues>,
@@ -104,6 +118,11 @@ pub struct Media {
 struct HlsSession {
     dir: PathBuf,
     start: u32,
+    /// First segment not seen complete yet (segments are written in order)
+    next: AtomicU32,
+    /// Latest segment the player asked for
+    wanted: AtomicU32,
+    suspended: AtomicBool,
     encoder: Encoder,
     child: Mutex<Child>,
     last_access: StdMutex<Instant>,
@@ -136,8 +155,8 @@ impl Media {
             ffmpeg,
             ffprobe,
             probes: StdMutex::new(HashMap::new()),
-            qsv: AtomicBool::new(false),
-            qsv_failed: StdMutex::new(Default::default()),
+            gpu: OnceLock::new(),
+            gpu_failed: StdMutex::new(Default::default()),
             hls_root,
             sessions: Mutex::new(HashMap::new()),
             live,
@@ -165,39 +184,53 @@ impl Media {
     }
 
     pub fn encoder(&self, file_key: &str) -> Encoder {
-        if self.qsv.load(Ordering::Relaxed) && !self.qsv_failed.lock().unwrap().contains(file_key) {
-            Encoder::Qsv
-        } else {
-            Encoder::X264
+        match self.gpu.get() {
+            Some(gpu) if !self.gpu_failed.lock().unwrap().contains(file_key) => match gpu {
+                Gpu::Qsv => Encoder::Qsv,
+                Gpu::Vaapi { .. } => Encoder::Vaapi,
+            },
+            _ => Encoder::X264,
         }
     }
 
-    /// Check once whether Intel Quick Sync works here (decode → resize → encode on the GPU). On this kind of
-    /// laptop (Intel + NVIDIA) it works through DXVA2 but not D3D11, so that's the device type used.
+    /// Check once whether a GPU encoder works here (upload → resize → encode on the GPU).
     pub async fn detect_encoder(&self) {
         let Some(ffmpeg) = &self.ffmpeg else { return };
-        let args = [
-            "-hide_banner", "-loglevel", "error",
-            "-init_hw_device", "qsv=qs:hw_any,child_device_type=dxva2", "-filter_hw_device", "qs",
-            "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24", "-t", "1",
-            "-vf", "format=nv12,hwupload=extra_hw_frames=16,scale_qsv=w=1280:h=720",
-            "-c:v", "h264_qsv", "-f", "null", "-",
-        ];
-        let ok = tokio_command(ffmpeg)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
-        self.qsv.store(ok, Ordering::Relaxed);
-        println!("Video encoder: {}", if ok { "Intel Quick Sync (GPU)" } else { "libx264 (CPU)" });
+        for gpu in gpu_candidates() {
+            match test_gpu(ffmpeg, &gpu).await {
+                Ok(()) => {
+                    let _ = self.gpu.set(gpu);
+                    break;
+                }
+                Err(detail) => println!("GPU encoding is not available ({gpu:?}): {detail}"),
+            }
+        }
+        println!(
+            "Video encoder: {}",
+            match self.gpu.get() {
+                Some(Gpu::Qsv) => "Intel Quick Sync (GPU)",
+                Some(Gpu::Vaapi { .. }) => "VA-API (GPU)",
+                None => "libx264 (CPU)",
+            }
+        );
     }
 
     pub fn encoder_name(&self) -> &'static str {
-        if self.qsv.load(Ordering::Relaxed) { "qsv" } else { "x264" }
+        match self.gpu.get() {
+            Some(Gpu::Qsv) => "qsv",
+            Some(Gpu::Vaapi { .. }) => "vaapi",
+            None => "x264",
+        }
+    }
+
+    /// Tallest picture the automatic quality choice should ask for: a small CPU can't encode 1080p in real time.
+    pub fn auto_max_height(&self) -> u32 {
+        if self.gpu.get().is_none() && small_cpu() { 720 } else { 1080 }
+    }
+
+    fn gpu_gave_up(&self, file_key: &str, detail: &str) {
+        eprintln!("[ffmpeg] the GPU could not convert {file_key}, using the CPU encoder {detail}");
+        self.gpu_failed.lock().unwrap().insert(file_key.to_string());
     }
 
     // ---------- probing (#8: cached per file) ----------
@@ -258,15 +291,24 @@ impl Media {
 
     // ---------- shared argument builders ----------
 
-    fn hw_input_args(encoder: Encoder) -> Vec<String> {
-        match encoder {
-            Encoder::Qsv => [
+    fn hw_input_args(&self, encoder: Encoder, probe: &Probe) -> Vec<String> {
+        match (encoder, self.gpu.get()) {
+            (Encoder::Qsv, _) => [
                 "-init_hw_device", "qsv=qs:hw_any,child_device_type=dxva2", "-filter_hw_device", "qs",
                 "-hwaccel", "qsv", "-hwaccel_device", "qs", "-hwaccel_output_format", "qsv",
             ]
             .map(String::from)
             .to_vec(),
-            Encoder::X264 => vec![],
+            (Encoder::Vaapi, Some(Gpu::Vaapi { device })) => {
+                let mut args = vaapi_device_args(device);
+                // HDR is tone-mapped on the CPU, so its frames are decoded there. For codecs the GPU can't decode,
+                // ffmpeg falls back to the CPU by itself.
+                if !probe.hdr {
+                    args.extend(["-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi"].map(String::from));
+                }
+                args
+            }
+            _ => vec![],
         }
     }
 
@@ -288,26 +330,34 @@ impl Media {
                 };
                 args.extend(["-vf".into(), filter, "-c:v".into(), "h264_qsv".into(), "-preset".into(), "veryfast".into()]);
             }
-            Encoder::X264 => {
-                let mut chain = Vec::new();
-                if probe.hdr {
-                    chain.push(
-                        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
-                            .to_string(),
-                    );
-                }
-                if h != sh {
-                    chain.push(format!("scale={w}:{h}"));
-                }
-                chain.push("format=yuv420p".into());
-                args.extend(["-vf".into(), chain.join(","), "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into()]);
+            Encoder::Vaapi => {
+                let filter = if probe.hdr {
+                    format!("{},format=nv12,hwupload", cpu_scale_and_tonemap((sw, sh), (w, h), true).join(","))
+                } else {
+                    // frames are on the GPU already, or uploaded here if the CPU had to decode them; the scaler also
+                    // converts 10-bit to 8-bit
+                    format!("format=nv12|vaapi,hwupload,scale_vaapi=w={w}:h={h}:format=nv12:extra_hw_frames=24")
+                };
+                args.extend(["-vf".into(), filter, "-c:v".into(), "h264_vaapi".into(), "-bf".into(), "0".into()]);
             }
+            Encoder::X264 => {
+                let mut chain = cpu_scale_and_tonemap((sw, sh), (w, h), probe.hdr);
+                chain.push("format=yuv420p".into());
+                // superfast is about 20% faster than veryfast and looks the same at these bitrates
+                let speed = if small_cpu() { "superfast" } else { "veryfast" };
+                args.extend(["-vf".into(), chain.join(","), "-c:v".into(), "libx264".into(), "-preset".into(), speed.into()]);
+            }
+        }
+        if encoder == Encoder::Vaapi {
+            // the driver for older Intel chips gives blocky results with a variable bitrate
+            args.extend(["-rc_mode", if mbps.is_some() { "CBR" } else { "CQP" }].map(String::from));
         }
         match mbps {
             Some(m) => args.extend([
                 "-b:v".into(), format!("{m}M"), "-maxrate".into(), format!("{m}M"), "-bufsize".into(), format!("{}M", m * 2),
             ]),
             None if encoder == Encoder::X264 => args.extend(["-crf".into(), "21".into()]),
+            None if encoder == Encoder::Vaapi => args.extend(["-qp".into(), "23".into()]),
             None => args.extend(["-global_quality".into(), "23".into()]),
         }
         args
@@ -371,7 +421,7 @@ impl Media {
         loop {
             let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error"].map(String::from).to_vec();
             if !copy_video {
-                args.extend(Self::hw_input_args(encoder));
+                args.extend(self.hw_input_args(encoder, &probe));
             }
             args.extend(["-ss".into(), format!("{start:.3}"), "-i".into(), input.to_string()]);
             args.extend(["-map", "0:v:0", "-map"].map(String::from));
@@ -403,9 +453,8 @@ impl Media {
             if n == 0 {
                 let _ = child.start_kill();
                 let detail = stderr.lock().unwrap().clone();
-                if encoder == Encoder::Qsv && !copy_video {
-                    eprintln!("[ffmpeg] Quick Sync could not convert {file_key}, using the CPU encoder: {detail}");
-                    self.qsv_failed.lock().unwrap().insert(file_key.to_string());
+                if encoder != Encoder::X264 && !copy_video {
+                    self.gpu_gave_up(file_key, &detail);
                     encoder = Encoder::X264;
                     continue;
                 }
@@ -457,7 +506,7 @@ impl Media {
             let session = {
                 let mut sessions = self.sessions.lock().await;
                 let reuse = match sessions.get(session_key) {
-                    Some(s) if n >= s.start && n <= self.produced(s).await.unwrap_or(s.start) + 4 && s.encoder == encoder => {
+                    Some(s) if n >= s.start && n <= s.produced().await.unwrap_or(s.start) + 4 && s.encoder == encoder => {
                         Some(s.clone())
                     }
                     _ => None,
@@ -471,11 +520,14 @@ impl Media {
                         }
                         let s = Arc::new(self.start_hls(session_key, file_key, input, &probe, preset, audio_index, n, encoder).await?);
                         sessions.insert(session_key.to_string(), s.clone());
+                        tokio::spawn(limit_lead(Arc::downgrade(&s)));
                         s
                     }
                 }
             };
             *session.last_access.lock().unwrap() = Instant::now();
+            session.wanted.store(n, Ordering::Relaxed);
+            session.adjust().await;
             let segment = session.dir.join(format!("seg{n}.ts"));
             let deadline = Instant::now() + Duration::from_secs(120);
             loop {
@@ -488,35 +540,26 @@ impl Media {
                     if tokio::fs::metadata(&segment).await.is_ok() {
                         return Ok(segment);
                     }
-                    if encoder == Encoder::Qsv && self.produced(&session).await.is_none() {
-                        eprintln!("[ffmpeg] Quick Sync could not convert {file_key}, using the CPU encoder");
-                        self.qsv_failed.lock().unwrap().insert(file_key.to_string());
+                    if encoder != Encoder::X264 && session.produced().await.is_none() {
+                        self.gpu_gave_up(file_key, "");
                         encoder = Encoder::X264;
                         break; // retry with libx264
+                    }
+                    // start over on the next request instead of waiting for this dead session again
+                    let mut sessions = self.sessions.lock().await;
+                    if sessions.get(session_key).is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                        sessions.remove(session_key);
+                        let _ = tokio::fs::remove_dir_all(&session.dir).await;
                     }
                     bail!("ffmpeg stopped before producing segment {n}");
                 }
                 if Instant::now() > deadline {
                     bail!("timed out waiting for segment {n}");
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
         Err(anyhow!("could not convert this video"))
-    }
-
-    /// Highest segment number already complete in a session (None if none yet).
-    async fn produced(&self, s: &HlsSession) -> Option<u32> {
-        let mut highest: Option<u32> = None;
-        if let Ok(mut dir) = tokio::fs::read_dir(&s.dir).await {
-            while let Ok(Some(entry)) = dir.next_entry().await {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(num) = name.strip_prefix("seg").and_then(|r| r.strip_suffix(".ts")).and_then(|r| r.parse::<u32>().ok()) {
-                    highest = Some(highest.map_or(num, |h| h.max(num)));
-                }
-            }
-        }
-        highest
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -537,7 +580,7 @@ impl Media {
         let offset = (start_segment * HLS_SEGMENT_SECONDS) as f64;
         let seg = HLS_SEGMENT_SECONDS;
         let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error"].map(String::from).to_vec();
-        args.extend(Self::hw_input_args(encoder));
+        args.extend(self.hw_input_args(encoder, probe));
         args.extend(["-ss".into(), format!("{offset:.3}"), "-i".into(), input.to_string()]);
         args.extend(["-map".into(), "0:v:0".into(), "-map".into(), format!("0:a:{audio_index}?"), "-sn".into()]);
         args.extend(Self::encode_args(encoder, probe, Some(preset.height), Some(preset.mbps)));
@@ -566,6 +609,9 @@ impl Media {
         Ok(HlsSession {
             dir,
             start: start_segment,
+            next: AtomicU32::new(start_segment),
+            wanted: AtomicU32::new(start_segment),
+            suspended: AtomicBool::new(false),
             encoder,
             child: Mutex::new(child),
             last_access: StdMutex::new(Instant::now()),
@@ -583,6 +629,102 @@ impl Media {
                 let _ = tokio::fs::remove_dir_all(&s.dir).await;
             }
         }
+    }
+}
+
+impl HlsSession {
+    /// Highest segment number already complete (None if none yet).
+    async fn produced(&self) -> Option<u32> {
+        let mut next = self.next.load(Ordering::Relaxed);
+        while tokio::fs::metadata(self.dir.join(format!("seg{next}.ts"))).await.is_ok() {
+            next += 1;
+        }
+        self.next.fetch_max(next, Ordering::Relaxed);
+        (next > self.start).then(|| next - 1)
+    }
+
+    /// Suspend ffmpeg when it is far enough ahead of the player, continue when the player catches up.
+    async fn adjust(&self) {
+        let next = self.produced().await.map_or(self.start, |n| n + 1);
+        let child = self.child.lock().await; // one decision at a time
+        let lead = next.saturating_sub(self.wanted.load(Ordering::Relaxed));
+        let suspended = self.suspended.load(Ordering::Relaxed);
+        let suspend = if suspended { lead > HLS_MIN_LEAD } else { lead > HLS_MAX_LEAD };
+        if suspend != suspended && crate::config::suspend_process(&child, suspend) {
+            self.suspended.store(suspend, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Keeps a session's lead over the player limited until the session is gone.
+async fn limit_lead(session: Weak<HlsSession>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Some(session) = session.upgrade() else { return };
+        session.adjust().await;
+    }
+}
+
+/// Two cores or fewer: real-time encoding needs the cheaper settings.
+fn small_cpu() -> bool {
+    static SMALL: LazyLock<bool> = LazyLock::new(|| std::thread::available_parallelism().is_ok_and(|n| n.get() <= 2));
+    *SMALL
+}
+
+/// Resize first, then HDR → SDR: tone mapping costs far more per pixel than resizing.
+fn cpu_scale_and_tonemap(from: (u32, u32), to: (u32, u32), hdr: bool) -> Vec<String> {
+    let mut chain = Vec::new();
+    if from != to {
+        chain.push(format!("scale={}:{}", to.0, to.1));
+    }
+    if hdr {
+        chain.push(
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv".into(),
+        );
+    }
+    chain
+}
+
+fn vaapi_device_args(device: &str) -> Vec<String> {
+    vec!["-init_hw_device".into(), format!("vaapi=va:{device}"), "-filter_hw_device".into(), "va".into()]
+}
+
+/// GPU encoders worth testing on this system.
+fn gpu_candidates() -> Vec<Gpu> {
+    if cfg!(windows) {
+        return vec![Gpu::Qsv];
+    }
+    let mut nodes = crate::config::read_dir_names(std::path::Path::new("/dev/dri"));
+    nodes.retain(|n| n.starts_with("renderD"));
+    nodes.sort();
+    nodes.into_iter().map(|n| Gpu::Vaapi { device: format!("/dev/dri/{n}") }).collect()
+}
+
+/// Convert one second of test video the way playback does.
+async fn test_gpu(ffmpeg: &str, gpu: &Gpu) -> Result<(), String> {
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error"].map(String::from).to_vec();
+    let output: &[&str] = match gpu {
+        // On laptops with Intel + NVIDIA graphics Quick Sync works through DXVA2 but not D3D11
+        Gpu::Qsv => {
+            args.extend(["-init_hw_device", "qsv=qs:hw_any,child_device_type=dxva2", "-filter_hw_device", "qs"].map(String::from));
+            &["-vf", "format=nv12,hwupload=extra_hw_frames=16,scale_qsv=w=1280:h=720", "-c:v", "h264_qsv"]
+        }
+        Gpu::Vaapi { device } => {
+            args.extend(vaapi_device_args(device));
+            &[
+                "-vf", "format=nv12|vaapi,hwupload,scale_vaapi=w=1280:h=720:format=nv12:extra_hw_frames=24",
+                "-c:v", "h264_vaapi", "-bf", "0", "-rc_mode", "CBR", "-b:v", "4M", "-maxrate", "4M", "-bufsize", "8M",
+            ]
+        }
+    };
+    args.extend(["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24", "-t", "1"].map(String::from));
+    args.extend(output.iter().chain(&["-f", "null", "-"]).map(|a| a.to_string()));
+    let run = tokio_command(ffmpeg).args(&args).stdin(Stdio::null()).output();
+    match tokio::time::timeout(Duration::from_secs(60), run).await {
+        Ok(Ok(out)) if out.status.success() => Ok(()),
+        Ok(Ok(out)) => Err(String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("ffmpeg failed").to_string()),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err("the test took too long".into()),
     }
 }
 
@@ -605,4 +747,34 @@ fn log_stderr(stderr: Option<tokio::process::ChildStderr>, tag: &str) -> Arc<Std
         });
     }
     last
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(hdr: bool) -> Probe {
+        Probe {
+            duration: Some(60.0), bitrate: None, video_codec: Some("hevc".into()), width: Some(3840), height: Some(1608), hdr,
+            audio: vec![], subtitles: vec![],
+        }
+    }
+
+    #[test]
+    fn hdr_is_resized_before_tone_mapping() {
+        for encoder in [Encoder::X264, Encoder::Vaapi] {
+            let args = Media::encode_args(encoder, &probe(true), Some(720), Some(4));
+            let filter = &args[1];
+            assert!(filter.starts_with("scale=1720:720,zscale="), "{filter}");
+        }
+    }
+
+    #[test]
+    fn vaapi_arguments() {
+        let limited = Media::encode_args(Encoder::Vaapi, &probe(false), Some(720), Some(4)).join(" ");
+        assert!(limited.contains("hwupload,scale_vaapi=w=1720:h=720:format=nv12"), "{limited}");
+        assert!(limited.contains("-c:v h264_vaapi") && limited.contains("-rc_mode CBR -b:v 4M"), "{limited}");
+        let full = Media::encode_args(Encoder::Vaapi, &probe(false), None, None).join(" ");
+        assert!(full.contains("-rc_mode CQP -qp 23"), "{full}");
+    }
 }
